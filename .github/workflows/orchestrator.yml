@@ -11,8 +11,8 @@ on:
         description: Formulario de Port serializado como JSON
         required: true
         type: string
-      port_run_id:
-        description: ID de la ejecución en Port
+      port_context:
+        description: Contexto JSON de Port Workflow, incluido el ID de ejecución del nodo
         required: false
         type: string
         default: ""
@@ -28,7 +28,7 @@ jobs:
   route:
     runs-on: ubuntu-latest
     env:
-      PORT_RUN_ID: ${{ inputs.port_run_id }}
+      PORT_WORKFLOW_NODE_RUN_ID: ${{ inputs.port_context != '' && (fromJSON(inputs.port_context).workflow_node_run_id || fromJSON(inputs.port_context).workflowNodeRunId || fromJSON(inputs.port_context).node_run_id || fromJSON(inputs.port_context).nodeRunId || '') || '' }}
       PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
       PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
       PORT_API_URL: ${{ vars.PORT_API_URL }}
@@ -38,7 +38,7 @@ jobs:
         env:
           ACTION: ${{ inputs.action_type }}
           JSON_DATA: ${{ inputs.json_data }}
-          RUN_ID: ${{ inputs.port_run_id }}
+          PORT_CONTEXT: ${{ inputs.port_context }}
         run: |
           set -euo pipefail
           case "$ACTION" in
@@ -49,7 +49,7 @@ jobs:
             *) echo "::error::action_type desconocido: $ACTION"; exit 1 ;;
           esac
           jq -e . <<<"$JSON_DATA" >/dev/null || { echo "::error::json_data no es JSON válido"; exit 1; }
-          payload=$(jq -cn --arg j "$JSON_DATA" --arg r "$RUN_ID" '{json_data:$j, port_run_id:$r}')
+          payload=$(jq -cn --arg j "$JSON_DATA" --arg p "$PORT_CONTEXT" '{json_data:$j, port_context:$p}')
           { echo "repo=$repo"; echo "workflow=$wf"; echo "payload=$payload"; } >> "$GITHUB_OUTPUT"
 
       - id: app
@@ -62,9 +62,9 @@ jobs:
       - name: Exportar token
         run: echo "GH_TOKEN=${{ steps.app.outputs.token }}" >> "$GITHUB_ENV"
 
-      - uses: AlejandroDiazBravoUNIR/tfm-reusable-workflows/.github/actions/port-log@main
+      - uses: AlejandroDiazBravoUNIR/tfm-reusable-workflows/.github/actions/port-workflow-report@main
         with:
-          message: "⏳ Orquestador: enrutando '${{ inputs.action_type }}' hacia ${{ steps.target.outputs.repo }}"
+          log_message: "Orquestador: enrutando '${{ inputs.action_type }}' hacia ${{ steps.target.outputs.repo }}"
 
       - name: Ejecutar autoservicio y esperar resultado
         uses: AlejandroDiazBravoUNIR/tfm-reusable-workflows/.github/actions/dispatch-and-wait@main
@@ -75,6 +75,13 @@ jobs:
           timeout_minutes: "90"
 
       - if: ${{ failure() }}
-        uses: AlejandroDiazBravoUNIR/tfm-reusable-workflows/.github/actions/port-log@main
+        uses: AlejandroDiazBravoUNIR/tfm-reusable-workflows/.github/actions/port-workflow-report@main
         with:
-          message: "❌ El autoservicio '${{ inputs.action_type }}' ha fallado. Revisa los logs en GitHub Actions: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          log_message: "El autoservicio '${{ inputs.action_type }}' ha fallado. Revisa los logs en GitHub Actions: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          status: FAILURE
+
+      - if: ${{ success() }}
+        uses: AlejandroDiazBravoUNIR/tfm-reusable-workflows/.github/actions/port-workflow-report@main
+        with:
+          log_message: "Orquestador: autoservicio '${{ inputs.action_type }}' completado."
+          status: SUCCESS
