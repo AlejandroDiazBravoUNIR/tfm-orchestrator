@@ -1,0 +1,80 @@
+name: IDP Orchestrator
+
+on:
+  workflow_dispatch:
+    inputs:
+      action_type:
+        description: account | cicd | infra | app
+        required: true
+        type: string
+      json_data:
+        description: Formulario de Port serializado como JSON
+        required: true
+        type: string
+      port_run_id:
+        description: ID de la ejecución en Port
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: idp-${{ inputs.action_type }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    env:
+      PORT_RUN_ID: ${{ inputs.port_run_id }}
+      PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
+      PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
+      PORT_API_URL: ${{ vars.PORT_API_URL }}
+    steps:
+      - name: Resolver repositorio destino
+        id: target
+        env:
+          ACTION: ${{ inputs.action_type }}
+          JSON_DATA: ${{ inputs.json_data }}
+          RUN_ID: ${{ inputs.port_run_id }}
+        run: |
+          set -euo pipefail
+          case "$ACTION" in
+            account) repo=tfm-account-provisioning; wf=provision-environment.yml ;;
+            cicd)    repo=tfm-cicd-resources;       wf=create-cicd-resources.yml ;;
+            infra)   repo=tfm-infra-deployment;     wf=deploy-app-infra.yml ;;
+            app)     repo=tfm-app-deployment;       wf=deploy-application.yml ;;
+            *) echo "::error::action_type desconocido: $ACTION"; exit 1 ;;
+          esac
+          jq -e . <<<"$JSON_DATA" >/dev/null || { echo "::error::json_data no es JSON válido"; exit 1; }
+          payload=$(jq -cn --arg j "$JSON_DATA" --arg r "$RUN_ID" '{json_data:$j, port_run_id:$r}')
+          { echo "repo=$repo"; echo "workflow=$wf"; echo "payload=$payload"; } >> "$GITHUB_OUTPUT"
+
+      - id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.IDP_APP_ID }}
+          private-key: ${{ secrets.IDP_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Exportar token
+        run: echo "GH_TOKEN=${{ steps.app.outputs.token }}" >> "$GITHUB_ENV"
+
+      - uses: AlejandroDiazBravoUNIR/tfm-reusable-workflows/.github/actions/port-log@main
+        with:
+          message: "⏳ Orquestador: enrutando '${{ inputs.action_type }}' hacia ${{ steps.target.outputs.repo }}"
+
+      - name: Ejecutar autoservicio y esperar resultado
+        uses: AlejandroDiazBravoUNIR/tfm-reusable-workflows/.github/actions/dispatch-and-wait@main
+        with:
+          repo: ${{ github.repository_owner }}/${{ steps.target.outputs.repo }}
+          workflow: ${{ steps.target.outputs.workflow }}
+          inputs_json: ${{ steps.target.outputs.payload }}
+          timeout_minutes: "90"
+
+      - if: ${{ failure() }}
+        uses: AlejandroDiazBravoUNIR/tfm-reusable-workflows/.github/actions/port-log@main
+        with:
+          message: "❌ El autoservicio '${{ inputs.action_type }}' ha fallado. Revisa los logs en GitHub Actions: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
